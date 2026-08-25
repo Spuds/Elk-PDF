@@ -3,10 +3,10 @@
 /**
  * @package "PDF" Addon for Elkarte
  * @author Spuds
- * @copyright (c) 2011-2024 Spuds
+ * @copyright (c) 2011-2026 Spuds
  * @license BSD http://opensource.org/licenses/BSD-3-Clause
  *
- * @version 1.2.1
+ * @version 1.2.4
  *
  */
 
@@ -33,7 +33,7 @@ class ElkPdf extends tFPDF
 	/** Image types we support */
 	private array $_validImageTypes = array(1 => 'gif', 2 => 'jpg', 3 => 'png', 9 => 'jpg');
 	/** holds html object from dom parser str_get_html */
-	private object $doc;
+	private DOMDocument $doc;
 	/** holds loaded image data */
 	private string $image_data;
 	/** @var array|bool holds results of getimagesize */
@@ -54,8 +54,23 @@ class ElkPdf extends tFPDF
 	private int $u = 0;
 	private int $i = 0;
 	private int $b = 0;
+	/** tracks ul/ol nesting depth to suppress spurious <p> line breaks inside list items */
+	private int $in_list = 0;
 	/** default font size */
 	private $font_size = 9;
+	/** default left margin, used to restore value when floats are involved (ila) */
+	private $default_lMargin;
+
+	/**
+	 * Sets the default left margin value.
+	 *
+	 * @param int $margin The default left margin to be applied.
+	 * @return void
+	 */
+	public function SetDefault_lMargin($margin)
+	{
+		$this->default_lMargin = $margin;
+	}
 
 	/**
 	 * Converts a block of HTML to appropriate fPDF commands
@@ -88,9 +103,9 @@ class ElkPdf extends tFPDF
 	 *
 	 * @return void
 	 */
-	private function processTag(int $i, string $tag) : void
+	private function processTag(int $i, string $tag)
 	{
-		// Between the tags, is text
+		// Between the tags, is plain text
 		if ($i % 2 === 0)
 		{
 			$tag = trim($tag);
@@ -137,7 +152,7 @@ class ElkPdf extends tFPDF
 	{
 		global $context;
 
-		// Up front, remove whitespace between html tags
+		// Up front, remove whitespace between HTML tags
 		$this->html = preg_replace('/(?:(?<=\>)|(?<=\/\>))(\s+)(?=\<\/?)/', '', $this->html);
 
 		// If this message has Levertine gallery images, lets render them now
@@ -153,9 +168,9 @@ class ElkPdf extends tFPDF
 		$this->doc = new \DOMDocument();
 
 		// Load the HTML into the instance
-		$this->doc->loadHTML(htmlspecialchars_decode(htmlentities($this->html)));
+		$this->doc->loadHTML(htmlspecialchars_decode(htmlentities($this->html)), LIBXML_NOERROR);
 
-		// ILA's will be shown in the post text, but only left aligned
+		// ILA's will be shown in the post-text, but only left aligned
 		$this->_prepare_ila();
 
 		// Gallery's are kind of special, see this function for ways to deal with them
@@ -170,7 +185,7 @@ class ElkPdf extends tFPDF
 	}
 
 	/**
-	 * Used to convert opening html tags to a corresponding fPDF style
+	 * Used to convert opening HTML tags to a corresponding fPDF style
 	 *
 	 * @param string $tag
 	 * @param array $attr
@@ -215,29 +230,27 @@ class ElkPdf extends tFPDF
 				break;
 			case 'ul':
 			case 'ol':
+				$this->in_list++;
 				$this->line_height = 6;
 				break;
 			case 'li':
 				$this->SetTextColor(190, 0, 0);
-				$this->Write($this->line_height, '     » ');
+				$this->Write($this->line_height, '     • ');
 				$this->_elk_set_text_color(-1);
 				break;
 			case 'br':
-				$this->Ln($this->line_height);
+				$this->SetLeftMargin($this->default_lMargin);
+				$this->Ln(max($this->ila_height - $this->y, $this->line_height));
 				break;
 			case 'p':
 				if (!$this->_first_node)
 				{
 					if ($this->ila_image_count === 0)
 					{
-						$this->Ln($this->ila_height - $this->y);
 						$this->ila_image_count = -1;
-						$this->ila_height = 0;
 					}
-					else
-					{
-						$this->Ln($this->line_height);
-					}
+					$this->Ln(max($this->ila_height - $this->y, $this->line_height));
+					$this->ila_height = 0;
 				}
 				break;
 			case 'div':
@@ -245,17 +258,13 @@ class ElkPdf extends tFPDF
 				{
 					if ($this->ila_image_count === 0)
 					{
-						$this->Ln($this->ila_height - $this->y);
 						$this->ila_image_count = -1;
-						$this->ila_height = 0;
 					}
-					else
-					{
-						$this->Ln($this->line_height);
-					}
+					$this->Ln(max($this->ila_height - $this->y, $this->line_height));
+					$this->ila_height = 0;
 				}
 
-				// If its the start of a quote block
+				// If it's the start of a quote block
 				if (isset($attr['class']) && strpos($attr['class'], 'quoteheader') !== false)
 				{
 					// Need to track the first quote, so we can tag the border box start
@@ -288,7 +297,7 @@ class ElkPdf extends tFPDF
 	}
 
 	/**
-	 * Convert a closing html tag to the corresponding fPDF commands
+	 * Convert a closing HTML tag to the corresponding fPDF commands
 	 *
 	 * @param string $tag
 	 */
@@ -324,6 +333,16 @@ class ElkPdf extends tFPDF
 				$tag = 'i';
 				$this->_set_style($tag, false);
 				break;
+				break;
+			case 'li':
+				// Only add a line break if not already at the start of a line.
+				// A trailing <br> inside the <li> will have already moved x back to lMargin,
+				// so emitting another Ln here would double-space link-only list items.
+				if ($this->x > $this->lMargin)
+				{
+					$this->Ln($this->line_height);
+				}
+				break;
 			case 'b':
 			case 'i':
 			case 'u':
@@ -334,7 +353,8 @@ class ElkPdf extends tFPDF
 				break;
 			case 'ul':
 			case 'ol':
-				$this->line_height = 5;
+				$this->in_list--;
+				$this->line_height = 4;
 				break;
 		}
 	}
@@ -348,12 +368,13 @@ class ElkPdf extends tFPDF
 		$this->_get_page_width();
 		$this->_get_page_height();
 		$this->ila_height = 0;
+		$this->SetLeftMargin($this->default_lMargin);
 	}
 
 	/**
 	 * Called when a page break needs to occur
 	 *
-	 * @return boolean
+	 * @return bool
 	 */
 	public function AcceptPageBreak(): bool
 	{
@@ -375,7 +396,7 @@ class ElkPdf extends tFPDF
 	}
 
 	/**
-	 * Add a link of text to the output
+	 * Add a text link to the output
 	 *
 	 * @param string $url
 	 * @param string $caption
@@ -499,7 +520,7 @@ class ElkPdf extends tFPDF
 	}
 
 	/**
-	 * Sets attachments array to the class
+	 * Sets an attachment array to the class
 	 *
 	 * @param array $attach
 	 */
@@ -509,20 +530,21 @@ class ElkPdf extends tFPDF
 	}
 
 	/**
-	 * Inserts images below the post text
+	 * Inserts images below the post-text
 	 * Attempts to place as many on a single line as possible
 	 */
 	public function add_attachments(): void
 	{
 		if (!empty($this->ila_height))
 		{
-			$this->Ln($this->ila_height - $this->y);
+			$this->Ln(max($this->ila_height - $this->y, $this->line_height));
 		}
 		else
 		{
 			$this->Ln($this->line_height);
 		}
 
+		$this->SetLeftMargin($this->default_lMargin);
 		$this->_draw_line();
 		$this->Ln(2);
 		$this->AutoPageBreak = false;
@@ -533,6 +555,13 @@ class ElkPdf extends tFPDF
 			if (isset($this->dontShowBelow[$attachment['id_attach']]))
 			{
 				continue;
+			}
+
+			// Trust but verify the mime type
+			$info = get_finfo_mime($attachment['filename']);
+			if (!empty($info) && $info !== $attachment['mime_type'])
+			{
+				$attachment['mime_type'] = $info;
 			}
 
 			switch ($attachment['mime_type'])
@@ -567,6 +596,7 @@ class ElkPdf extends tFPDF
 			// Detect and repair interlaced PNG files.
 			if ($type === 'PNG')
 			{
+				$this->force8bitPNG($attachment);
 				$this->deInterlace($attachment);
 			}
 
@@ -615,7 +645,7 @@ class ElkPdf extends tFPDF
 	}
 
 	/**
-	 * Currently tfpdf does not support webp or bmp, so we convert those
+	 * Currently, tfpdf does not support webp or bmp, so we convert those
 	 * to PNG (could use JPG as well, but have potential alpha png)
 	 *
 	 * @param array $attachment
@@ -638,7 +668,7 @@ class ElkPdf extends tFPDF
 		if (checkImagick())
 		{
 			$image = new Imagick($attachment['filename']);
-			$image->setImageFormat ('png');
+			$image->setImageFormat('png');
 			$success = $image->writeImage($this->temp_file);
 			$image->clear();
 		}
@@ -665,7 +695,7 @@ class ElkPdf extends tFPDF
 	}
 
 	/**
-	 * The pdf parser only works with none interlaced images.  This will
+	 * The PDF parser only works with none interlaced images.  This will
 	 * use GD or Imagick functions to create a new standard image for
 	 * insertion.
 	 *
@@ -716,16 +746,51 @@ class ElkPdf extends tFPDF
 	}
 
 	/**
-	 * Inserts images with left "in line" alignment.  Only one image per line with wrapped text.
+	 * Converts a 16bit PNG image attachment to an 8-bit PNG format for compatibility.
+	 *
+	 * @param array $attachment Reference to the attachment array containing file details,
+	 * including 'file_hash' and 'filename'.
+	 * @return void
+	 */
+	private function force8bitPNG(array &$attachment): void
+	{
+		require_once(SUBSDIR . '/Graphics.subs.php');
+
+		$this->temp_file = CACHEDIR . '/' . $attachment['file_hash'] . '.gal';
+		if (checkImagick())
+		{
+			$img = new Imagick($attachment['filename']);
+			$img->setImageDepth(8);
+			$img->setImageType(Imagick::IMGTYPE_TRUECOLOR);
+			$success = $img->writeImage($this->temp_file);
+			$img->clear();
+		}
+		elseif (checkGD())
+		{
+			$img = imagecreatefrompng($attachment['filename']);
+			imagealphablending($img, false);
+			imagesavealpha($img, true);
+			imageinterlace($img, 0);
+			$success = imagepng($img, $this->temp_file);
+		}
+
+		if (isset($success) && $success === true)
+		{
+			$attachment['filename'] = $this->temp_file;
+		}
+	}
+
+	/**
+	 * Inserts images with the left "in line" alignment.  Only one image per line with wrapped text.
 	 *
 	 * @param array $attr
 	 */
 	private function _add_image(array $attr): void
 	{
-		// With a source lets fetch it
+		// With a source let's fetch it
 		if (isset($attr['src']))
 		{
-			// Load the image in to memory, set type based on what is loaded
+			// Load the image in to memory, set the type based on what is loaded
 			$this->_fetch_image($attr['src']);
 
 			// Nothing loaded, or not an image we process or ... show a link instead
@@ -742,13 +807,7 @@ class ElkPdf extends tFPDF
 			// Some scaling may be needed to conform to our 2x2 grid
 			$this->_setImageAttr($attr);
 			[$thumbwidth, $thumbheight] = $this->_scale_image($attr['width'], $attr['height']);
-
-			// If we output a previous image "inline" then we need to add this image below the previous
-			// before we plop in this new image
-			if ($this->y < $this->ila_height)
-			{
-				$this->Ln($this->ila_height - $this->y);
-			}
+			$smiley = $thumbheight < 18;
 
 			// Does it fit on this page, or is a new one needed?
 			if ($this->y + $thumbheight > $this->PageBreakTrigger)
@@ -762,24 +821,81 @@ class ElkPdf extends tFPDF
 			$GLOBALS[$elkimg] = $this->image_data;
 
 			// Add the image, keep smiles and other small images inline
-			$smiley = $thumbheight < 18;
 			if (!$smiley)
 			{
 				$this->ila_image_count--;
-				$this->ila_height = ceil($this->y + $thumbheight + 2);
 
-				// Already in a line, break to a newline
-				if ($this->x > $this->lMargin)
+				// Can this image stack to the right of the previous ILA image on the same row?
+				// Space needed: gap of 2 before image + thumbwidth; cell trailing 2px sits at the margin edge.
+				$fits_beside = ($this->ila_height > 0)
+					&& ($this->y <= $this->ila_height)
+					&& ($this->x + $thumbwidth + 2 <= $this->default_lMargin + $this->page_width);
+
+				if ($fits_beside)
 				{
-					$this->Ln(1);
+					// Stack horizontally - keep y position, expand the row height if this image is taller
+					$this->ila_height = (int) max($this->ila_height, (int) ceil($this->y + $thumbheight + 2));
+				}
+				else
+				{
+					// Start a new image row - reset lMargin BEFORE Ln so x lands at the correct position
+					$this->SetLeftMargin($this->default_lMargin);
+
+					if ($this->ila_height > 0 && $this->y < $this->ila_height)
+					{
+						// Drop below the previous image row
+						$this->Ln(max((int) ($this->ila_height - $this->y), $this->line_height));
+					}
+					elseif ($this->x > $this->lMargin)
+					{
+						// Mid-line text - break to a clean line
+						$this->Ln($this->line_height);
+					}
+
+					// After moving down, check the new row fits on this page
+					if ($this->y + $thumbheight > $this->PageBreakTrigger)
+					{
+						$this->AddPage();
+					}
+
+					// Set ila_height after any Ln/page calls so y is current
+					$this->ila_height = (int) ceil($this->y + $thumbheight + 2);
 				}
 			}
 
 			// Output the image
-			$this->Image('elkimg://' . $elkimg, $this->x, $this->y, $thumbwidth, $thumbheight, $attr['type'] ?? '');
+			$this->Image('elkimg://' . $elkimg, $this->x + 2, $this->y, $thumbwidth, $thumbheight, $attr['type'] ?? '');
 
-			// Wrap the image in a left aligned cell
+			// Wrap the image in a left-aligned cell
 			$this->Cell($thumbwidth + 2, $thumbheight, $smiley ? ' ' : '', 0, 0, 'L', false);
+
+			if (!$smiley)
+			{
+				if ($this->ila_image_count > 0)
+				{
+					$new_margin = $this->lMargin + $thumbwidth + 2;
+					$remaining = ($this->default_lMargin + $this->page_width) - $new_margin;
+
+					// Only offset the margin for text flow if there is enough room to be useful.
+					// ~30 mm gives roughly 9 characters at 9 pt before wrapping.
+					if ($remaining >= 30)
+					{
+						$this->SetLeftMargin($new_margin);
+					}
+					else
+					{
+						// Not enough room beside the images - drop the cursor below the image row
+						// so that any immediately following text does not overwrite the images.
+						$this->SetLeftMargin($this->default_lMargin);
+						$this->Ln(max($this->ila_height - $this->y, $this->line_height));
+						$this->ila_height = 0;
+					}
+				}
+				else
+				{
+					$this->SetLeftMargin($this->default_lMargin);
+				}
+			}
 
 			unset($GLOBALS[$elkimg], $this->image_data, $this->image_info);
 		}
@@ -894,7 +1010,7 @@ class ElkPdf extends tFPDF
 		$across = 2;
 		$down = 3;
 
-		// Max width and height
+		// Max width and height, accounting for gutter space
 		$max_width = floor($this->page_width / $across - ($across - 1) * 2);
 		$max_height = floor($this->page_height / $down - ($down - 1) * 2);
 
@@ -968,6 +1084,8 @@ class ElkPdf extends tFPDF
 	{
 		global $txt;
 
+		$this->SetLeftMargin($this->default_lMargin);
+
 		// Make sure the head stays with the body
 		if ($this->y + 4 > $this->page_height)
 		{
@@ -1003,7 +1121,7 @@ class ElkPdf extends tFPDF
 	 */
 	public function end_message(): void
 	{
-		$this->Ln(!empty($this->ila_height) ? $this->ila_height - $this->y : 10);
+		$this->Ln(!empty($this->ila_height) ? max($this->ila_height - $this->y, $this->line_height) : 10);
 		$this->ila_height = 0;
 	}
 
@@ -1016,7 +1134,10 @@ class ElkPdf extends tFPDF
 
 		$linktree = $context['category_name'] . ' » ' . (!empty($context['parent_boards']) ? implode(' » ', $context['parent_boards']) . ' » ' : '') . $context['board_name'] . ' » ' . $txt['topic_started'] . ': ' . $context['poster_name'] . ' ' . $txt['search_on'] . ' ' . $context['post_time'];
 
-		// Print the linktree followed by a solid bar
+		// Reset ILA state on every page (covers auto page-breaks where begin_page() is not called)
+		$this->ila_height = 0;
+		$this->SetLeftMargin($this->default_lMargin);
+		$this->SetLeftMargin($this->default_lMargin);
 		$this->SetFont($this->font_face, '', $this->font_size);
 		$this->_elk_set_text_color(0, 0, 0);
 		$this->SetFillColor(0, 0, 0);
@@ -1041,6 +1162,7 @@ class ElkPdf extends tFPDF
 	{
 		global $scripturl, $topic, $mbname, $txt, $context;
 
+		$this->SetLeftMargin($this->default_lMargin);
 		$this->SetFont($this->font_face, '', $this->font_size - 1);
 		$this->SetY($this->h - 6);
 		$this->_draw_line();

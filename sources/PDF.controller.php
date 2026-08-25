@@ -3,10 +3,10 @@
 /**
  * @package "PDF" Addon for Elkarte
  * @author Spuds
- * @copyright (c) 2011-2022 Spuds
+ * @copyright (c) 2011-2026 Spuds
  * @license BSD http://opensource.org/licenses/BSD-3-Clause
  *
- * @version 1.2.0
+ * @version 1.2.4
  *
  */
 
@@ -98,6 +98,18 @@ class PDF_Controller extends Action_Controller
 		$context['posts'] = topicMessages($topic, false);
 		$posts_id = array_keys($context['posts']);
 
+		// If a specific message was requested (e.g. topic=64.msg413), limit to that single post
+		$start = $_REQUEST['start'] ?? '';
+		if (strpos($start, 'msg') === 0)
+		{
+			$requested_msg = (int) substr($start, 3);
+			if ($requested_msg > 0 && isset($context['posts'][$requested_msg]))
+			{
+				$context['posts'] = array($requested_msg => $context['posts'][$requested_msg]);
+				$posts_id = array($requested_msg);
+			}
+		}
+
 		$context['topic_subject'] = $context['posts'][min($posts_id)]['subject'];
 
 		// Fetch image attachments so we can print them
@@ -166,6 +178,7 @@ class PDF_Controller extends Action_Controller
 		$pdf->SetTitle(un_htmlspecialchars($mbname) . '_' . $context['board_name'], true);
 		$pdf->SetSubject($context['topic_subject'], true);
 		$pdf->SetMargins($this->pdf_wmargin, $this->pdf_hmargin);
+		$pdf->SetDefault_lMargin($this->pdf_wmargin);
 		$pdf->SetAutoPageBreak(true,$margin); // 1 cm
 		$pdf->SetLineWidth(.1);
 
@@ -207,10 +220,7 @@ class PDF_Controller extends Action_Controller
 		}
 
 		// Load images
-		if (!empty($context['printattach'][$post['id_msg']]))
-		{
-			$pdf->set_attachments($context['printattach'][$post['id_msg']]);
-		}
+		$pdf->set_attachments($context['printattach'][$post['id_msg']] ?? []);
 
 		// Write message body.
 		$pdf->write_html(preg_replace_callback('~(&#(\d{1,7}|x[0-9a-fA-F]{1,6});)~', 'fixchar__callback', $post['body']));
