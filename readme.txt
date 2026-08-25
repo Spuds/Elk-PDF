@@ -16,10 +16,3 @@ Utilizes DomDocument
  o Includes topic image attachments in the PDF
  o Maintains some basic text formatting
  o No source edits, all done with hooks.
-
-[color=blue][b][size=12pt][u]Repo[/u][/size][/b][/color]
-https://bitbucket.org/spuds_/elk_pdf
-[color=blue][b][size=12pt][u]Source[/u][/size][/b][/color]
-https://bitbucket.org/spuds_/elk_pdf/src
-[color=blue][b][size=12pt][u]Download[/u][/size][/b][/color]
-https://bitbucket.org/spuds_/elk_pdf/downloads
