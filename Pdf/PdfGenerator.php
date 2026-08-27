@@ -3,7 +3,7 @@
 /**
  * @package "PDF" Addon for Elkarte
  * @author Spuds
- * @copyright (c) 2011-2025 Spuds
+ * @copyright (c) 2011-2026 Spuds
  * @license BSD http://opensource.org/licenses/BSD-3-Clause
  *
  * @version 2.0.0
@@ -42,7 +42,7 @@ class PdfGenerator extends tFPDF
 	/** Image types we support */
 	private array $_validImageTypes = [1 => 'gif', 2 => 'jpg', 3 => 'png', 9 => 'jpg'];
 	/** holds html object from dom parser str_get_html */
-	private object $doc;
+	private \DOMDocument $doc;
 	/** holds loaded image data */
 	private string $image_data;
 	/** @var array|bool holds results of getimagesize */
@@ -63,6 +63,8 @@ class PdfGenerator extends tFPDF
 	private int $u = 0;
 	private int $i = 0;
 	private int $b = 0;
+	/** Tracks ul/ol nesting depth to suppress spurious <p> line breaks inside list items */
+	private int $in_list = 0;
 	/** default font size */
 	private $font_size = 9;
 	/** default left margin, used to restore value when floats are involved (ila) */
@@ -110,7 +112,7 @@ class PdfGenerator extends tFPDF
 	 *
 	 * @return void
 	 */
-	private function processTag(int $i, string $tag) : void
+	private function processTag(int $i, string $tag): void
 	{
 		// Between the tags is plain text
 		if ($i % 2 === 0)
@@ -193,7 +195,7 @@ class PdfGenerator extends tFPDF
 
 		// Clean it up for proper printing
 		$this->html = html_entity_decode(un_htmlspecialchars($this->html), ENT_QUOTES, 'UTF-8');
-		$this->html = strip_tags($this->html, '<a><img><div><p><br><blockquote><pre><ol><ul><li><hr><b><i><u><strong><em><cite>');
+		$this->html = strip_tags($this->html, '<a><img><div><p><br><blockquote><pre><ol><ul><li><hr><b><i><u><strong><em>');
 	}
 
 	/**
@@ -224,20 +226,8 @@ class PdfGenerator extends tFPDF
 				break;
 			case 'blockquote':
 				$this->_elk_set_text_color(100, 100, 45);
+				$this->SetFont($this->font_face, '', $this->font_size - 1);
 				$this->Ln(4);
-
-				// Need to track the first quote, so we can tag the border box start
-				if ($this->in_quote === 0)
-				{
-					$this->quote_start_y = $this->GetY();
-					$this->SetFont($this->font_face, '', $this->font_size - 1);
-				}
-
-				// Keep track of quote depth so they are indented
-				$this->lMargin += ($this->in_quote) * 5;
-				$this->SetLeftMargin($this->lMargin);
-				$this->in_quote++;
-
 				break;
 			case 'i':
 			case 'em':
@@ -250,12 +240,12 @@ class PdfGenerator extends tFPDF
 				$this->_href = $attr['href'];
 				break;
 			case 'img':
-				$this->SetLeftMargin($this->default_lMargin);
 				$this->_add_image($attr);
 				break;
 			case 'ul':
 			case 'ol':
-				$this->line_height = 5;
+				$this->in_list++;
+				$this->line_height = 6;
 				break;
 			case 'li':
 				$this->SetTextColor(190, 0, 0);
@@ -263,6 +253,7 @@ class PdfGenerator extends tFPDF
 				$this->_elk_set_text_color(-1);
 				break;
 			case 'br':
+				$this->SetLeftMargin($this->default_lMargin);
 				$this->Ln(max($this->ila_height - $this->y, $this->line_height));
 				break;
 			case 'p':
@@ -271,11 +262,10 @@ class PdfGenerator extends tFPDF
 					if ($this->ila_image_count === 0)
 					{
 						$this->ila_image_count = -1;
-						$this->ila_height = 0;
 					}
 					$this->Ln(max($this->ila_height - $this->y, $this->line_height));
+					$this->ila_height = 0;
 				}
-
 				break;
 			case 'div':
 				if (!$this->_first_node)
@@ -283,13 +273,28 @@ class PdfGenerator extends tFPDF
 					if ($this->ila_image_count === 0)
 					{
 						$this->ila_image_count = -1;
-						$this->ila_height = 0;
 					}
 					$this->Ln(max($this->ila_height - $this->y, $this->line_height));
+					$this->ila_height = 0;
 				}
 
+				// If it's the start of a quote block
+				if (isset($attr['class']) && str_contains($attr['class'], 'quoteheader'))
+				{
+					// Need to track the first quote, so we can tag the border box start
+					if ($this->in_quote === 0)
+					{
+						$this->quote_start_y = $this->GetY();
+						$this->SetFont($this->font_face, '', $this->font_size - 1);
+					}
+
+					// Keep track of quote depth so they are indented
+					$this->lMargin += ($this->in_quote) * 5;
+					$this->SetLeftMargin($this->lMargin);
+					$this->in_quote++;
+				}
 				// Maybe a codeblock
-				if (isset($attr['class']) && strpos($attr['class'], 'codeheader') !== false)
+				elseif (isset($attr['class']) && str_contains($attr['class'], 'codeheader'))
 				{
 					$this->_draw_line();
 					$this->AddFont('DejaVuMono', '', 'DejaVuSansMono.ttf', true);
@@ -324,7 +329,7 @@ class PdfGenerator extends tFPDF
 				$this->in_quote--;
 				$this->lMargin -= ($this->in_quote) * 5;
 				$this->SetLeftMargin($this->lMargin);
-				$this->Ln(4);
+				$this->Ln(8);
 
 				if ($this->in_quote === 0)
 				{
@@ -334,10 +339,6 @@ class PdfGenerator extends tFPDF
 					$this->_draw_box();
 				}
 				break;
-			case 'li':
-			case 'cite':
-				$this->Ln($this->line_height);
-				break;
 			case 'strong':
 				$tag = 'b';
 				$this->_set_style($tag, false);
@@ -345,6 +346,16 @@ class PdfGenerator extends tFPDF
 			case 'em':
 				$tag = 'i';
 				$this->_set_style($tag, false);
+				break;
+				break;
+			case 'li':
+				// Only add a line break if not already at the start of a line.
+				// A trailing <br> inside the <li> will have already moved x back to lMargin,
+				// so emitting another Ln here would double-space link-only list items.
+				if ($this->x > $this->lMargin)
+				{
+					$this->Ln($this->line_height);
+				}
 				break;
 			case 'b':
 			case 'i':
@@ -356,6 +367,7 @@ class PdfGenerator extends tFPDF
 				break;
 			case 'ul':
 			case 'ol':
+				$this->in_list--;
 				$this->line_height = 4;
 				break;
 		}
@@ -376,7 +388,7 @@ class PdfGenerator extends tFPDF
 	/**
 	 * Called when a page break needs to occur
 	 *
-	 * @return boolean
+	 * @return bool
 	 */
 	public function AcceptPageBreak(): bool
 	{
@@ -750,6 +762,7 @@ class PdfGenerator extends tFPDF
 			$img = imagecreatefrompng($attachment['filename']);
 			imagealphablending($img, false);
 			imagesavealpha($img, true);
+			imageinterlace($img, 0);
 			$success = imagepng($img, $this->temp_file);
 		}
 
@@ -766,13 +779,10 @@ class PdfGenerator extends tFPDF
 	 */
 	private function _add_image(array $attr): void
 	{
-		// With a source let's fetch it
 		if (isset($attr['src']))
 		{
-			// Load the image in to memory, set the type based on what is loaded
 			$this->_fetch_image($attr['src']);
 
-			// Nothing loaded, or not an image we process or ... show a link instead
 			if (empty($this->image_data) || empty($this->image_info) || !isset($this->_validImageTypes[$this->image_info[2]]))
 			{
 				$this->ila_image_count--;
@@ -783,54 +793,91 @@ class PdfGenerator extends tFPDF
 				return;
 			}
 
-			// Some scaling may be needed to conform to our 2x2 grid
+			// Detect if this is a smiley
+			$isSmiley = (isset($attr['class']) && str_contains($attr['class'], 'smiley'))
+				|| str_contains($attr['src'], '/smileys/');
+
+			// Set image attributes
 			$this->_setImageAttr($attr);
-			[$thumbwidth, $thumbheight] = $this->_scale_image($attr['width'], $attr['height']);
+			[$thumbwidth, $thumbheight] = $this->_scale_image((int) $attr['width'], (int) $attr['height'], $isSmiley);
 
-			// If we output the previous image "inline", then we need to add this image below the previous
-			// before we plop in this new image
-			if ($this->y < $this->ila_height)
-			{
-				$this->Ln(max($this->ila_height - $this->y, $this->line_height));
-			}
+			$smiley = $isSmiley || $thumbheight < 10;
 
-			// Does it fit on this page, or is a new one needed?
+			// Check if a new page is needed
 			if ($this->y + $thumbheight > $this->PageBreakTrigger)
 			{
 				$this->AddPage();
 				$this->ila_height = 0;
 			}
 
-			// Use our stream wrapper since we have the data in memory
+			// Stream wrapper
 			$elkimg = 'img' . md5($this->image_data);
 			$GLOBALS[$elkimg] = $this->image_data;
 
-			// Add the image, keep smiles and other small images inline
-			$smiley = $thumbheight < 18;
-			if (!$smiley)
+			if ($smiley)
 			{
-				$this->ila_image_count--;
-				$this->ila_height = ceil($this->y + $thumbheight + 2);
+				// Vertically center smiley within the current line height
+				$yOffset = max(0, ($this->line_height - $thumbheight) / 2);
 
-				// Already in a line, break to a newline
-				if ($this->x > $this->lMargin || $this->ila_image_count === 0)
-				{
-					$this->Ln($this->line_height);
-					$this->ila_height += $this->line_height;
-				}
+				// Render inline smiley
+				$this->Image('elkimg://' . $elkimg, $this->x, $this->y + $yOffset, $thumbwidth, $thumbheight, $attr['type'] ?? '');
+
+				// Advance cursor X position with a small spacing gap (~0.8mm)
+				$this->SetX($this->x + $thumbwidth + 0.8);
 			}
-
-			// Output the image
-			$this->Image('elkimg://' . $elkimg, $this->x, $this->y, $thumbwidth, $thumbheight, $attr['type'] ?? '');
-
-			// Wrap the image in a left-aligned cell
-			$this->Cell($thumbwidth + 2, $thumbheight, $smiley ? ' ' : '', 0, 0, 'L', false);
-
-			if (!$smiley)
+			else
 			{
+				// Regular image handling with row stacking and margin offsets
+				$this->ila_image_count--;
+
+				$fits_beside = ($this->ila_height > 0)
+					&& ($this->y <= $this->ila_height)
+					&& ($this->x + $thumbwidth + 2 <= $this->default_lMargin + $this->page_width);
+
+				if ($fits_beside)
+				{
+					$this->ila_height = (int) max($this->ila_height, (int) ceil($this->y + $thumbheight + 2));
+				}
+				else
+				{
+					$this->SetLeftMargin($this->default_lMargin);
+
+					if ($this->ila_height > 0 && $this->y < $this->ila_height)
+					{
+						$this->Ln(max((int) ($this->ila_height - $this->y), $this->line_height));
+					}
+					elseif ($this->x > $this->lMargin)
+					{
+						$this->Ln($this->line_height);
+					}
+
+					if ($this->y + $thumbheight > $this->PageBreakTrigger)
+					{
+						$this->AddPage();
+					}
+
+					$this->ila_height = (int) ceil($this->y + $thumbheight + 2);
+				}
+
+				// Output regular image
+				$this->Image('elkimg://' . $elkimg, $this->x + 2, $this->y, $thumbwidth, $thumbheight, $attr['type'] ?? '');
+				$this->Cell($thumbwidth + 2, $thumbheight, '', 0, 0, 'L', false);
+
 				if ($this->ila_image_count > 0)
 				{
-					$this->SetLeftMargin($this->lMargin + $thumbwidth + 2);
+					$new_margin = $this->lMargin + $thumbwidth + 2;
+					$remaining = ($this->default_lMargin + $this->page_width) - $new_margin;
+
+					if ($remaining >= 30)
+					{
+						$this->SetLeftMargin($new_margin);
+					}
+					else
+					{
+						$this->SetLeftMargin($this->default_lMargin);
+						$this->Ln(max($this->ila_height - $this->y, $this->line_height));
+						$this->ila_height = 0;
+					}
 				}
 				else
 				{
@@ -906,8 +953,11 @@ class PdfGenerator extends tFPDF
 			return;
 		}
 
+		// Add svg to the list of valid image types for local files for smiley support
+		$validExtensions = array_merge($this->_validImageTypes, ['svg']);
+
 		if ($pathinfo['extension'] === 'gal' ||
-			(strpos($name, $boardurl) !== false && in_array($pathinfo['extension'], $this->_validImageTypes, true)))
+			(str_contains($name, $boardurl) && in_array($pathinfo['extension'], $validExtensions, true)))
 		{
 			// Gallery image?
 			if ($pathinfo['extension'] === 'gal')
@@ -930,8 +980,46 @@ class PdfGenerator extends tFPDF
 			$this->image_data = fetch_web_data($name);
 		}
 
+		if (empty($this->image_data))
+		{
+			return;
+		}
+
+		// Handle SVG rasterization to PNG
+		if (strtolower($pathinfo['extension']) === 'svg' || strpos($this->image_data, '<svg') !== false)
+		{
+			$this->_convertSvgToPng();
+		}
+
 		// Image size and type
 		$this->image_info = @getimagesizefromstring($this->image_data);
+	}
+
+	/**
+	 * Converts in-memory SVG image data to PNG format using Imagick.
+	 */
+	private function _convertSvgToPng(): void
+	{
+		if (!ImageMagick::canUse() || empty($this->image_data))
+		{
+			return;
+		}
+
+		try
+		{
+			$im = new Imagick();
+			$im->setBackgroundColor(new \ImagickPixel('transparent'));
+			$im->readImageBlob($this->image_data);
+			$im->setImageFormat('png32');
+
+			$this->image_data = $im->getImageBlob();
+			$im->clear();
+		}
+		catch (\Exception $e)
+		{
+			// Conversion failed, reset image_data so it falls back to a text link
+			$this->image_data = '';
+		}
 	}
 
 	/**
@@ -943,8 +1031,20 @@ class PdfGenerator extends tFPDF
 	 *
 	 * @return array (width, height)
 	 */
-	private function _scale_image(int $width, int $height): array
+	private function _scale_image(int $width, int $height, bool $isSmiley = false): array
 	{
+		if ($isSmiley)
+		{
+			// Target height matches line height (typically ~4.0 - 4.5 mm)
+			$thumbHeight = min((float) $this->line_height, 4.2);
+
+			// Maintain aspect ratio
+			$aspectRatio = ($height > 0) ? ($width / $height) : 1.0;
+			$thumbWidth = $thumbHeight * $aspectRatio;
+
+			return [$thumbWidth, $thumbHeight];
+		}
+
 		// Normalize to page units
 		$width = (int) $this->_px2mm($width);
 		$height = (int) $this->_px2mm($height);
@@ -1075,7 +1175,8 @@ class PdfGenerator extends tFPDF
 
 		$linktree = $context['category_name'] . ' » ' . (!empty($context['parent_boards']) ? implode(' » ', $context['parent_boards']) . ' » ' : '') . $context['board_name'] . ' » ' . $txt['topic_started'] . ': ' . $context['poster_name'] . ' ' . $txt['search_on'] . ' ' . $context['post_time'];
 
-		// Print the linktree followed by a solid bar
+		// Reset ILA state on every page (covers auto page-breaks where begin_page() is not called)
+		$this->ila_height = 0;
 		$this->SetLeftMargin($this->default_lMargin);
 		$this->SetFont($this->font_face, '', $this->font_size);
 		$this->_elk_set_text_color(0, 0, 0);

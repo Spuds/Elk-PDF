@@ -83,7 +83,7 @@ class VariableStream
 	/**
 	 * Callback for ftell()
 	 * @return int
-     */
+	 */
 	public function stream_tell(): int
 	{
 		return $this->position;

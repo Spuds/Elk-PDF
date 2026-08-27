@@ -3,7 +3,7 @@
 /**
  * @package "PDF" Addon for Elkarte
  * @author Spuds
- * @copyright (c) 2011-2025 Spuds
+ * @copyright (c) 2011-2026 Spuds
  * @license BSD http://opensource.org/licenses/BSD-3-Clause
  *
  * @version 2.0.0
@@ -13,7 +13,6 @@
 namespace Addons\Pdf;
 
 use ElkArte\AbstractController;
-use ElkArte\Controller\ElkPdf;
 use ElkArte\Exceptions\Exception;
 use ElkArte\ext\Pdf\VariableStream;
 use ElkArte\Helper\Util;
@@ -105,8 +104,16 @@ class Pdf extends AbstractController
 
 		// Get all the messages in this topic
 		$_GET['images'] = true;
-		$context['posts'] = topicMessages($topic, false);
+		$context['posts'] = topicMessages($topic, true);
 		$posts_id = array_keys($context['posts']);
+
+		// If a specific message was requested (e.g. topic=64.msg413), limit to that single post
+		$requested_msg = $this->_req->getQuery('msg', 'intval', '');
+		if (!empty($requested_msg) && isset($context['posts'][$requested_msg]))
+		{
+			$context['posts'] = [$requested_msg => $context['posts'][$requested_msg]];
+			$posts_id = [$requested_msg];
+		}
 
 		$context['topic_subject'] = $context['posts'][min($posts_id)]['subject'];
 
@@ -130,10 +137,6 @@ class Pdf extends AbstractController
 
 		// Extra memory is always good with PDF creation
 		detectServer()->setMemoryLimit('128M');
-
-		// Core PDF functions
-		require_once(EXTDIR . '/Pdf/tFPDF.php');
-		require_once(EXTDIR . '/Pdf/VariableStream.php');
 
 		try
 		{

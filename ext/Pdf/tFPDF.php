@@ -11,7 +11,6 @@
 
 namespace ElkArte\ext\Pdf;
 
-use ElkArte\ext\Exception;
 use ElkArte\ext\Pdf\font\unifont\TTFontFile;
 
 class tFPDF
@@ -626,7 +625,7 @@ class tFPDF
 				$s .= '$originalsize=' . $originalsize . ";\n";
 				$s .= '$fontkey=\'' . $fontkey . "';\n";
 				$s .= "?>";
-				if (is_writable(dirname($this->fontpath . 'Pdf/unifont/' . 'x')))
+				if (is_writable(dirname($this->fontpath . 'unifont/' . 'x')))
 				{
 					$fh = fopen($unifilename . '.mtx.php', 'wb');
 					fwrite($fh, $s, strlen($s));
