@@ -13,9 +13,9 @@
 use ElkArte\User;
 
 /**
- * integrate_prepare_display_context hook
+ * integrate_display_buttons hook, called from \Controller\Display.php
  *
- * - Can be used to add additional buttons to topic views
+ * - Used to add additional buttons to topic views
  */
 function idb_elk2pdf(&$output)
 {
