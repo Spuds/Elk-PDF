@@ -15,7 +15,7 @@
  * @version 2.0.0
  */
 ]]></license>
-	<install for="2.0.0 Beta 1 - 2.0.99">
+	<install for="2.0.0 Beta 2 - 2.0.99">
 		<readme type="file" parsebbc="true">readme.txt</readme>
 		<license type="inline">This Elkarte addon is released under a BSD-3-Clause license.</license>
 		<require-dir name="Pdf" destination="ADDONSDIR" />
@@ -23,7 +23,7 @@
 		<hook hook="integrate_prepare_display_context" file="ADDONSDIR/Pdf/PdfIntegrate.php" function="idb_elk2pdf" />
 	</install>
 
-	<uninstall for="2.0.0 Beta 1 - 2.0.99">
+	<uninstall for="2.0.0 Beta 2 - 2.0.99">
 		<hook reverse="true" hook="integrate_prepare_display_context" file="ADDONSDIR/Pdf/PdfIntegrate.php" function="idb_elk2pdf" />
 		<remove-dir name="ADDONSDIR/Pdf" />
 		<remove-dir name="EXTDIR/Pdf" />
