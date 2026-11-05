@@ -440,7 +440,7 @@ class PdfGenerator extends tFPDF
 		foreach ($elements as $node)
 		{
 			$parent = $node->parentNode;
-			$ilaDetected = strpos($node->getAttribute('src'), 'dlattach') !== false && $parent->hasAttribute('data-lightboximage');
+			$ilaDetected = str_contains($node->getAttribute('src'), 'dlattach') && $parent->hasAttribute('data-lightboximage');
 			if ($ilaDetected)
 			{
 				$attach_id = $parent->getAttribute('data-lightboximage');
@@ -986,7 +986,7 @@ class PdfGenerator extends tFPDF
 		}
 
 		// Handle SVG rasterization to PNG
-		if (strtolower($pathinfo['extension']) === 'svg' || strpos($this->image_data, '<svg') !== false)
+		if (strtolower($pathinfo['extension']) === 'svg' || str_contains($this->image_data, '<svg'))
 		{
 			$this->_convertSvgToPng();
 		}
