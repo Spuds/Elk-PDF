@@ -20,11 +20,13 @@
 		<license type="inline">This Elkarte addon is released under a BSD-3-Clause license.</license>
 		<require-dir name="Pdf" destination="ADDONSDIR" />
 		<require-dir name="ext" destination="SOURCEDIR" />
-		<hook hook="integrate_prepare_display_context" file="ADDONSDIR/Pdf/PdfIntegrate.php" function="idb_elk2pdf" />
+		<hook hook="integrate_display_buttons" file="ADDONSDIR/Pdf/PdfIntegrate.php" function="idb_elk2pdf_display_buttons" />
+		<hook hook="integrate_prepare_display_context" file="ADDONSDIR/Pdf/PdfIntegrate.php" function="idb_elk2pdf_prepare_display_context" />
 	</install>
 
 	<uninstall for="2.0.0 Beta 2 - 2.0.99">
-		<hook reverse="true" hook="integrate_prepare_display_context" file="ADDONSDIR/Pdf/PdfIntegrate.php" function="idb_elk2pdf" />
+		<hook reverse="true" hook="integrate_prepare_display_context" file="ADDONSDIR/Pdf/PdfIntegrate.php" function="idb_elk2pdf_prepare_display_context" />
+		<hook reverse="true" hook="integrate_display_buttons" file="ADDONSDIR/Pdf/PdfIntegrate.php" function="idb_elk2pdf_display_buttons" />
 		<remove-dir name="ADDONSDIR/Pdf" />
 		<remove-dir name="EXTDIR/Pdf" />
 	</uninstall>
