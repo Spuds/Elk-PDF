@@ -13,6 +13,7 @@
 namespace Addons\Pdf;
 
 use ElkArte\AbstractController;
+use ElkArte\Errors;
 use ElkArte\Exceptions\Exception;
 use ElkArte\ext\Pdf\VariableStream;
 use ElkArte\Helper\Util;
@@ -59,12 +60,12 @@ class Pdf extends AbstractController
 		}
 
 		// You have to be able to print to create PDF's
-		if (!empty($modSettings['disable_print_topic']) || !allowedTo('send_topic'))
+		if (!empty($modSettings['disable_print_topic']))
 		{
 			unset($this->_req->query->action);
 			$context['theme_loaded'] = false;
 
-			\Errors::instance()->fatal_lang_error('feature_disabled', false);
+			Errors::instance()->fatal_lang_error('feature_disabled', false);
 		}
 
 		// Clear out any template layers
@@ -95,7 +96,7 @@ class Pdf extends AbstractController
 		$context['category_name'] = $board_info['cat']['name'];
 		$context['poster_name'] = $topicinfo['poster_name'];
 		$context['post_time'] = standardTime($topicinfo['poster_time'], false);
-		$context['parent_boards'] = array();
+		$context['parent_boards'] = [];
 
 		foreach ($board_info['parent_boards'] as $parent)
 		{
@@ -104,7 +105,7 @@ class Pdf extends AbstractController
 
 		// Get all the messages in this topic
 		$_GET['images'] = true;
-		$context['posts'] = topicMessages($topic, true);
+		$context['posts'] = topicMessages($topic, 'pdf');
 		$posts_id = array_keys($context['posts']);
 
 		// If a specific message was requested (e.g. topic=64.msg413), limit to that single post
@@ -324,10 +325,10 @@ class Pdf extends AbstractController
 	private function beautify_filename($filename)
 	{
 		// reduce consecutive characters, file   name.zip" becomes "file-name.zip"
-		$filename = preg_replace(array('/ +/', '/_+/', '/-+/'), '-', $filename);
+		$filename = preg_replace(['/ +/', '/_+/', '/-+/'], '-', $filename);
 
 		// "file--.--.-.--name.zip" becomes "file.name.zip"
-		$filename = preg_replace(array('/-*\.-*/', '/\.{2,}/'), '.', $filename);
+		$filename = preg_replace(['/-*\.-*/', '/\.{2,}/'], '.', $filename);
 
 		// ".file-name.-" becomes "file-name"
 		return trim($filename, '.-');

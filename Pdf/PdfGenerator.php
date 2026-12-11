@@ -21,6 +21,18 @@ use Imagick;
 
 class PdfGenerator extends tFPDF
 {
+	use PdfTableRenderer;
+
+	/** The gap between inline images and text, in millimeters. */
+	private const INLINE_IMAGE_GAP = 0.8;
+	/** The minimum width of text next to an inline image, in millimeters. */
+	private const MINIMUM_IMAGE_TEXT_WIDTH = 30;
+	/** The monospace font to use. */
+	private const MONOSPACE_FONT = 'dejavumono';
+	/** The padding for callout boxes, in millimeters. */
+	private const CALLOUT_PADDING = 2.0;
+	/** Top of the usable area after the page header */
+	private float $pageBodyTop = 0;
 	/** Current href src */
 	private string $_href = '';
 	/** Tallest image in a line */
@@ -29,10 +41,14 @@ class PdfGenerator extends tFPDF
 	private int $page_width = 0;
 	/** Page height less margins */
 	private int $page_height = 0;
-	/** If we are in a quote or not */
+	/** Current blockquote nesting depth */
 	private int $in_quote = 0;
-	/** Start position of a quote block, used to draw a box */
-	private int $quote_start_y = 0;
+	/** Top of the quote border on the current page */
+	private float $quote_start_y = 0;
+	private float $quoteLeft = 0;
+	private int $quoteCalloutDepth = 0;
+	/** @var list<array{left: float, top: float}> Open callout boxes */
+	private array $callouts = [];
 	/** Line height for breaks etc */
 	private int $line_height = 4;
 	/** The HTML that will be parsed */
@@ -41,11 +57,11 @@ class PdfGenerator extends tFPDF
 	private bool $_first_node = true;
 	/** Image types we support */
 	private array $_validImageTypes = [1 => 'gif', 2 => 'jpg', 3 => 'png', 9 => 'jpg'];
-	/** holds html object from dom parser str_get_html */
+	/** Holds html object from dom parser str_get_html */
 	private \DOMDocument $doc;
-	/** holds loaded image data */
+	/** Holds loaded image data */
 	private string $image_data;
-	/** @var array|bool holds results of getimagesize */
+	/** @var array|bool Holds results of getimagesize */
 	private $image_info = [];
 	/** Primary font face to use in the PDF, 'DejaVu' or 'OpenSans' */
 	private string $font_face = 'OpenSans';
@@ -57,12 +73,12 @@ class PdfGenerator extends tFPDF
 	private array $dontShowBelow = [];
 	/** current line height position, used to force linebreak on the next image */
 	private int $ila_height = 0;
+	/** Right edge of the current row of inline attachment images. */
+	private float $ilaRight = 0;
 	/** Tracks usage of ila style images so we clear after the last one */
 	private int $ila_image_count = -1;
-	/** Tracks nesting of U, B, I style tags {$tag} Dynamic creation */
-	private int $u = 0;
-	private int $i = 0;
-	private int $b = 0;
+	/** Counts open inline formatting tags by PDF style. */
+	private array $styleDepth = ['b' => 0, 'i' => 0, 'u' => 0, 's' => 0];
 	/** Tracks ul/ol nesting depth to suppress spurious <p> line breaks inside list items */
 	private int $in_list = 0;
 	/** default font size */
@@ -90,7 +106,7 @@ class PdfGenerator extends tFPDF
 	{
 		// Prepare the html for PDF-ifiing
 		$this->html = $html;
-		$this->_prepare_html();
+		[$tables, $inlineCode] = $this->_prepare_html();
 
 		// Set the default font family
 		$this->SetFont($this->font_face, '', $this->font_size);
@@ -98,39 +114,117 @@ class PdfGenerator extends tFPDF
 		// Split up all the tags
 		$tags = preg_split('~<(.*?)>~', $this->html, -1, PREG_SPLIT_DELIM_CAPTURE);
 
+		$textEnd = null;
+		$pendingSpace = false;
+		$whitespace = " \t\r\n\f";
 		foreach ($tags as $i => $tag)
 		{
-			$this->processTag($i, $tag);
+			$isCode = $i % 2 !== 0 && isset($inlineCode[$tag]);
+			if ($isCode)
+			{
+				$tag = $inlineCode[$tag];
+			}
+			elseif ($i % 2 !== 0)
+			{
+				$this->processTag($tag, $tables);
+				continue;
+			}
+
+			$leftTrimmed = ltrim($tag, $whitespace);
+			$text = rtrim($leftTrimmed, $whitespace);
+			if ($text === '')
+			{
+				$pendingSpace = $pendingSpace || $tag !== '';
+				continue;
+			}
+
+			$spaceBefore = $pendingSpace || $leftTrimmed !== $tag;
+			$pendingSpace = $text !== $leftTrimmed;
+
+			// Preserve one HTML space between text runs when no line break or image moved the cursor.
+			if ($spaceBefore && $textEnd === [$this->page, $this->x, $this->y])
+			{
+				$text = ' ' . $text;
+			}
+
+			if ($isCode)
+			{
+				$font = [$this->FontFamily, $this->getTextStyle()];
+				$this->loadMonospaceFont();
+				$this->SetFont(self::MONOSPACE_FONT, str_replace(['B', 'I'], '', $font[1]));
+			}
+
+			if ($this->_href)
+			{
+				$this->_add_link($this->_href, $text);
+			}
+			else
+			{
+				$this->Write($this->line_height, $text);
+			}
+
+			if ($isCode)
+			{
+				$this->SetFont(...$font);
+			}
+
+			$textEnd = [$this->page, $this->x, $this->y];
 		}
 	}
 
 	/**
-	 * Processes a tag within the given index and tag
-	 *
-	 * @param int $i The index of the tag
-	 * @param string $tag The tag to process
-	 *
-	 * @return void
+	 * Keep wrapped text clear of the current image row.
 	 */
-	private function processTag(int $i, string $tag): void
+	public function Write($h, $txt, $link = '')
 	{
-		// Between the tags is plain text
-		if ($i % 2 === 0)
+		if ($this->InHeader || $this->InFooter || $this->y >= $this->ila_height || $this->lMargin >= $this->ilaRight)
 		{
-			$tag = trim($tag);
+			parent::Write($h, $txt, $link);
+			return;
+		}
 
-			// Text or link text?
-			if ($this->_href)
+		if ($this->w - $this->rMargin - $this->ilaRight < self::MINIMUM_IMAGE_TEXT_WIDTH)
+		{
+			$this->clearImageRow();
+			parent::Write($h, $txt, $link);
+			return;
+		}
+
+		$left = $this->lMargin;
+		$page = $this->page;
+		$this->SetLeftMargin($this->ilaRight);
+		try
+		{
+			parent::Write($h, $txt, $link);
+		}
+		finally
+		{
+			if ($this->page === $page)
 			{
-				$this->_add_link($this->_href, $tag);
-			}
-			elseif (!empty($tag))
-			{
-				$this->Write($this->line_height, $tag);
+				$this->SetLeftMargin($left);
 			}
 		}
-		// HTML Tag
-		elseif ($tag[0] === '/')
+	}
+
+	/**
+	 * Clears the current row of inline images, moving the cursor to the next line.
+	 */
+	private function clearImageRow(): void
+	{
+		$this->SetLeftMargin($this->bodyLeftMargin());
+		$this->Ln($this->ila_height - $this->y);
+		$this->ila_height = 0;
+	}
+
+	/**
+	 * Processes an HTML tag.
+	 *
+	 * @param string $tag The tag to process
+	 * @param array<string, \DOMElement> $tables Tables keyed by their HTML placeholder
+	 */
+	private function processTag(string $tag, array $tables): void
+	{
+		if ($tag[0] === '/')
 		{
 			$this->_close_tag(trim(substr($tag, 1)));
 		}
@@ -150,19 +244,28 @@ class PdfGenerator extends tFPDF
 				}
 			}
 
+			if ($tag === 'pdf-table')
+			{
+				if (isset($tables[$attr['id'] ?? '']))
+				{
+					$this->renderTable($tables[$attr['id']]);
+				}
+
+				return;
+			}
+
 			$this->_open_tag($tag, $attr);
 		}
 	}
 
 	/**
-	 * Cleans up the HTML by removing tags / blocks that we cannot render
+	 * Cleans up the HTML and collects tables for block rendering.
+	 *
+	 * @return array{array<string, \DOMElement>, array<string, string>}
 	 */
-	private function _prepare_html(): void
+	private function _prepare_html(): array
 	{
 		global $context;
-
-		// Up front, remove whitespace between HTML tags
-		$this->html = preg_replace('/(?:(?<=\>)|(?<=\/\>))(\s+)(?=\<\/?)/', '', $this->html);
 
 		// If this message has Levertine gallery images, render them now
 		if (!empty($context['lgal_embeds']))
@@ -184,6 +287,15 @@ class PdfGenerator extends tFPDF
 		libxml_use_internal_errors($current);
 		libxml_clear_errors();
 
+		// Table attachments can still appear below the post.
+		$tables = $this->extractTables();
+		
+		// Prepare callout blocks for PDF rendering by converting them to custom PDF elements.
+		$this->prepareCallouts();
+		
+		// Inline code blocks are extracted and replaced with placeholders.
+		$inlineCode = $this->extractInlineCode();
+
 		// ILA's will be shown in the post-text, but only left aligned
 		$this->_prepare_ila();
 
@@ -193,9 +305,52 @@ class PdfGenerator extends tFPDF
 		// Save the updated HTML from the instance, remove the DOCTYPE, HTML and body tags automatically added
 		$this->html = preg_replace('~<(?:!DOCTYPE|/?(?:html|body))[^>]*>\s*~i', '', $this->doc->saveHTML());
 
-		// Clean it up for proper printing
+		// Clean & Strip the rest for proper printing
 		$this->html = html_entity_decode(un_htmlspecialchars($this->html), ENT_QUOTES, 'UTF-8');
-		$this->html = strip_tags($this->html, '<a><img><div><p><br><blockquote><pre><ol><ul><li><hr><b><i><u><strong><em>');
+		$this->html = strip_tags($this->html, '<a><img><div><p><br><blockquote><cite><pre><ol><ul><li><hr><b><i><u><strong><em><del><s><strike><pdf-table><pdf-code><pdf-callout><pdf-callout-title>');
+
+		return [$tables, $inlineCode];
+	}
+
+	/**
+	 * Prepares callout blocks for PDF rendering by converting them to custom PDF elements.
+	 */
+	private function prepareCallouts(): void
+	{
+		$xpath = new \DOMXPath($this->doc);
+		$box = "div[contains(concat(' ', normalize-space(@class), ' '), ' bbc_callout ')]";
+		$title = "p[contains(concat(' ', normalize-space(@class), ' '), ' bbc_callout_title ')]";
+		foreach ($xpath->query("//$box/$title | //$box") as $node)
+		{
+			$replacement = $this->doc->createElement($node->tagName === 'div' ? 'pdf-callout' : 'pdf-callout-title');
+			while ($node->firstChild !== null)
+			{
+				$replacement->appendChild($node->firstChild);
+			}
+			$node->parentNode->replaceChild($replacement, $node);
+		}
+	}
+
+	/**
+	 * Extracts inline code blocks from the HTML and replaces them with placeholders.
+	 *
+	 * @return array<string, string> An associative array mapping placeholders to their corresponding code content.
+	 */
+	private function extractInlineCode(): array
+	{
+		$code = [];
+		$xpath = new \DOMXPath($this->doc);
+		$class = "contains(concat(' ', normalize-space(@class), ' '), ' bbc_code_inline ')";
+		foreach ($xpath->query("//span[$class][not(ancestor::span[$class])]") as $span)
+		{
+			$id = bin2hex(random_bytes(8));
+			$placeholder = $this->doc->createElement('pdf-code');
+			$placeholder->setAttribute('id', $id);
+			$code['pdf-code id="' . $id . '"'] = $span->textContent;
+			$span->parentNode->replaceChild($placeholder, $span);
+		}
+
+		return $code;
 	}
 
 	/**
@@ -217,17 +372,25 @@ class PdfGenerator extends tFPDF
 				break;
 			case 'pre':
 				// Preformatted, like a code block
-				$this->AddFont('DejaVuMono', '', 'DejaVuSansMono.ttf', true);
-				$this->SetFont('DejaVuMono', '', $this->font_size - 2);
-				$this->_set_style('b', false);
-				$this->_set_style('i', false);
+				$this->loadMonospaceFont();
+				$this->SetFont(self::MONOSPACE_FONT, '', $this->font_size - 1);
 				$this->Ln($this->line_height);
 				$this->_draw_line();
 				break;
 			case 'blockquote':
-				$this->_elk_set_text_color(100, 100, 45);
-				$this->SetFont($this->font_face, '', $this->font_size - 1);
-				$this->Ln(4);
+				$this->Ln(max($this->line_height, $this->ila_height - $this->y));
+				$this->ila_height = 0;
+				if ($this->in_quote === 0)
+				{
+					$this->quote_start_y = $this->y;
+					$this->quoteLeft = $this->bodyLeftMargin();
+					$this->quoteCalloutDepth = count($this->callouts);
+					$this->_elk_set_text_color(100, 100, 45);
+					$this->SetFont($this->font_face, $this->inlineStyle(), $this->font_size - .5);
+				}
+				$this->in_quote++;
+				$this->SetLeftMargin($this->bodyLeftMargin());
+				$this->SetX($this->lMargin);
 				break;
 			case 'i':
 			case 'em':
@@ -236,7 +399,17 @@ class PdfGenerator extends tFPDF
 			case 'u':
 				$this->_set_style('u', true);
 				break;
+			case 'del':
+			case 's':
+			case 'strike':
+				$this->_set_style('s', true);
+				break;
 			case 'a':
+				if (isset($attr['class']) && str_contains($attr['class'], 'codeoperation'))
+				{
+					break;
+				}
+				
 				$this->_href = $attr['href'];
 				break;
 			case 'img':
@@ -253,8 +426,14 @@ class PdfGenerator extends tFPDF
 				$this->_elk_set_text_color(-1);
 				break;
 			case 'br':
-				$this->SetLeftMargin($this->default_lMargin);
+				$this->SetLeftMargin($this->bodyLeftMargin());
 				$this->Ln(max($this->ila_height - $this->y, $this->line_height));
+				break;
+			case 'pdf-callout':
+				$this->openCallout();
+				break;
+			case 'pdf-callout-title':
+				$this->_set_style('b', true);
 				break;
 			case 'p':
 				if (!$this->_first_node)
@@ -268,6 +447,11 @@ class PdfGenerator extends tFPDF
 				}
 				break;
 			case 'div':
+				if (in_array('quote-read-more', explode(' ', $attr['class'] ?? ''), true))
+				{
+					break;
+				}
+
 				if (!$this->_first_node)
 				{
 					if ($this->ila_image_count === 0)
@@ -278,27 +462,11 @@ class PdfGenerator extends tFPDF
 					$this->ila_height = 0;
 				}
 
-				// If it's the start of a quote block
-				if (isset($attr['class']) && str_contains($attr['class'], 'quoteheader'))
-				{
-					// Need to track the first quote, so we can tag the border box start
-					if ($this->in_quote === 0)
-					{
-						$this->quote_start_y = $this->GetY();
-						$this->SetFont($this->font_face, '', $this->font_size - 1);
-					}
-
-					// Keep track of quote depth so they are indented
-					$this->lMargin += ($this->in_quote) * 5;
-					$this->SetLeftMargin($this->lMargin);
-					$this->in_quote++;
-				}
-				// Maybe a codeblock
-				elseif (isset($attr['class']) && str_contains($attr['class'], 'codeheader'))
+				if (isset($attr['class']) && str_contains($attr['class'], 'codeheader'))
 				{
 					$this->_draw_line();
-					$this->AddFont('DejaVuMono', '', 'DejaVuSansMono.ttf', true);
-					$this->SetFont('DejaVuMono', '', $this->font_size - 1);
+					$this->loadMonospaceFont();
+					$this->SetFont(self::MONOSPACE_FONT, '', $this->font_size - .5);
 				}
 				break;
 			case 'hr':
@@ -322,31 +490,51 @@ class PdfGenerator extends tFPDF
 		switch ($tag)
 		{
 			// Closing tag
+			case 'pdf-callout':
+				$this->closeCallout();
+				break;
+			case 'pdf-callout-title':
+				$this->_set_style('b', false);
+				$this->Ln($this->line_height);
+				break;
 			case 'pre':
-				$this->SetFont($this->font_face, '', $this->font_size);
+				$this->SetFont($this->font_face, $this->inlineStyle(), $this->in_quote > 0 ? $this->font_size - .5 : $this->font_size);
 				break;
 			case 'blockquote':
-				$this->in_quote--;
-				$this->lMargin -= ($this->in_quote) * 5;
-				$this->SetLeftMargin($this->lMargin);
-				$this->Ln(8);
-
 				if ($this->in_quote === 0)
 				{
-					$this->SetFont($this->font_face, '', $this->font_size);
+					break;
+				}
+
+				$this->Ln(max($this->line_height, $this->ila_height - $this->y));
+				$this->ila_height = 0;
+				$this->in_quote--;
+				if ($this->in_quote === 0)
+				{
+					$this->drawQuoteBox(min($this->y, $this->PageBreakTrigger));
+					$this->SetFont($this->font_face, $this->inlineStyle(), $this->font_size);
 					$this->_elk_set_text_color(0, 0, 0);
-					$this->SetFillColor(0, 0, 0);
-					$this->_draw_box();
+				}
+
+				$this->SetLeftMargin($this->bodyLeftMargin());
+				$this->Ln($this->line_height);
+				break;
+			case 'cite':
+				if ($this->in_quote > 0)
+				{
+					$this->Ln($this->line_height);
 				}
 				break;
 			case 'strong':
-				$tag = 'b';
-				$this->_set_style($tag, false);
+				$this->_set_style('b', false);
 				break;
 			case 'em':
-				$tag = 'i';
-				$this->_set_style($tag, false);
+				$this->_set_style('i', false);
 				break;
+			case 'del':
+			case 's':
+			case 'strike':
+				$this->_set_style('s', false);
 				break;
 			case 'li':
 				// Only add a line break if not already at the start of a line.
@@ -386,27 +574,79 @@ class PdfGenerator extends tFPDF
 	}
 
 	/**
-	 * Called when a page break needs to occur
-	 *
-	 * @return bool
+	 * Calculates the left margin for the body of the page, taking into account quote and callout nesting.
 	 */
-	public function AcceptPageBreak(): bool
+	private function bodyLeftMargin(): float
 	{
-		// If in a quote block, close the current outline box
-		if ($this->in_quote > 0)
-		{
-			$this->Rect($this->lMargin, $this->quote_start_y, ($this->w - $this->rMargin - $this->lMargin), ($this->h - $this->quote_start_y - $this->bMargin), 'D');
-		}
-
-		return $this->AutoPageBreak;
+		return $this->default_lMargin + 5 * $this->in_quote + self::CALLOUT_PADDING * count($this->callouts);
 	}
 
 	/**
-	 * Draws a rectangular box around a quote block
+	 * Draws a box around the current quote block if it has content.
 	 */
-	private function _draw_box(): void
+	private function drawQuoteBox(float $bottom): void
 	{
-		$this->Rect($this->lMargin, $this->quote_start_y, ($this->w - $this->rMargin - $this->lMargin), ($this->GetY() - $this->quote_start_y), 'D');
+		if ($bottom > $this->quote_start_y)
+		{
+			$this->Rect($this->quoteLeft, $this->quote_start_y, $this->w - $this->rMargin - $this->quoteLeft,
+				$bottom - $this->quote_start_y, 'D');
+		}
+	}
+
+	/**
+	 * Opens a new callout box.
+	 */
+	private function openCallout(): void
+	{
+		$left = $this->bodyLeftMargin();
+		if ($this->x > $left || $this->ila_height > $this->y)
+		{
+			$this->Ln(max($this->line_height, $this->ila_height - $this->y));
+		}
+		$this->ila_height = 0;
+
+		if ($this->y + 2 * (self::CALLOUT_PADDING + $this->line_height) > $this->PageBreakTrigger)
+		{
+			$this->AddPage($this->CurOrientation, $this->CurPageSize, $this->CurRotation);
+		}
+
+		$this->callouts[] = ['left' => $left, 'top' => $this->y];
+		$this->SetLeftMargin($this->bodyLeftMargin());
+		$this->Ln(self::CALLOUT_PADDING);
+	}
+
+	/**
+	 * Closes the current callout box.
+	 */
+	private function closeCallout(): void
+	{
+		$callout = array_pop($this->callouts);
+		if ($callout === null)
+		{
+			return;
+		}
+
+		$endOfText = $this->y + ($this->x > $this->lMargin ? $this->line_height : 0);
+		$bottom = max($endOfText, $this->ila_height) + self::CALLOUT_PADDING;
+		$this->drawCalloutBox($callout, min($bottom, $this->PageBreakTrigger));
+		$this->ila_height = 0;
+		$this->SetLeftMargin($this->bodyLeftMargin());
+		$this->SetY($bottom + self::CALLOUT_PADDING);
+	}
+
+	/**
+	 * Draws a callout box if it has content.
+	 *
+	 * @param array{left: float, top: float} $callout The callout box's left and top coordinates.
+	 * @param float $bottom The bottom coordinate of the callout box.
+	 */
+	private function drawCalloutBox(array $callout, float $bottom): void
+	{
+		if ($bottom > $callout['top'])
+		{
+			$right = $this->w - max(0, $this->rMargin - self::CALLOUT_PADDING);
+			$this->Rect($callout['left'], $callout['top'], $right - $callout['left'], $bottom - $callout['top']);
+		}
 	}
 
 	/**
@@ -417,13 +657,12 @@ class PdfGenerator extends tFPDF
 	 */
 	private function _add_link(string $url, string $caption = ''): void
 	{
-		// Underline blue text for links
+		// Keep the active font and emphasis while adding link decoration.
+		$style = $this->getTextStyle();
 		$this->SetTextColor(0, 0, 255);
-		$this->_set_style('u', true);
-		$this->SetFont($this->font_face, '', ($this->in_quote ? $this->font_size - 1 : $this->font_size));
-		$this->Write($this->line_height, !empty($caption) ? $caption : ' ', $url);
-		$this->SetFont($this->font_face, '', $this->font_size);
-		$this->_set_style('u', false);
+		$this->SetFont('', $style . 'U');
+		$this->Write($this->line_height, $caption !== '' ? $caption : ' ', $url);
+		$this->SetFont('', $style);
 		$this->SetTextColor(-1);
 	}
 
@@ -578,28 +817,15 @@ class PdfGenerator extends tFPDF
 				$attachment['mime_type'] = $info;
 			}
 
-			switch ($attachment['mime_type'])
+			$type = match ($attachment['mime_type'])
 			{
-				case 'image/jpeg':
-				case 'image/jpg':
-					$type = 'JPG';
-					break;
-				case 'image/png':
-					$type = 'PNG';
-					break;
-				case 'image/gif':
-					$type = 'GIF';
-					break;
-				case 'image/webp':
-					$type = 'WEBP';
-					break;
-				case 'image/bmp':
-					$type = 'BMP';
-					break;
-				default:
-					$type = '';
-					break;
-			}
+				'image/jpeg', 'image/jpg' => 'JPG',
+				'image/png' => 'PNG',
+				'image/gif' => 'GIF',
+				'image/webp' => 'WEBP',
+				'image/bmp' => 'BMP',
+				default => '',
+			};
 
 			// Convert formats tfpdf does not support
 			if ($type === 'WEBP' || $type === 'BMP')
@@ -773,6 +999,18 @@ class PdfGenerator extends tFPDF
 	}
 
 	/**
+	 * Determines if the image is a smiley based on its source and class attributes.
+	 *
+	 * @param string $src The source URL of the image.
+	 * @param string $class The class attribute of the image.
+	 * @return bool True if the image is a smiley, false otherwise.
+	 */
+	private function isSmiley(string $src, string $class): bool
+	{
+		return str_contains($class, 'smiley') || str_contains($src, '/smileys/');
+	}
+
+	/**
 	 * Inserts images with the left "in line" alignment.  Only one image per line with wrapped text.
 	 *
 	 * @param array $attr
@@ -793,15 +1031,39 @@ class PdfGenerator extends tFPDF
 				return;
 			}
 
-			// Detect if this is a smiley
-			$isSmiley = (isset($attr['class']) && str_contains($attr['class'], 'smiley'))
-				|| str_contains($attr['src'], '/smileys/');
+			$isSmiley = $this->isSmiley($attr['src'], $attr['class'] ?? '');
 
 			// Set image attributes
 			$this->_setImageAttr($attr);
 			[$thumbwidth, $thumbheight] = $this->_scale_image((int) $attr['width'], (int) $attr['height'], $isSmiley);
 
 			$smiley = $isSmiley || $thumbheight < 10;
+
+			if ($smiley)
+			{
+				$width = $this->cMargin + self::INLINE_IMAGE_GAP + $thumbwidth;
+				$right = $this->w - $this->rMargin;
+				if ($this->y < $this->ila_height)
+				{
+					if ($right - $this->ilaRight < max(self::MINIMUM_IMAGE_TEXT_WIDTH, $width))
+					{
+						$this->clearImageRow();
+					}
+					else
+					{
+						$this->SetX(max($this->x, $this->ilaRight));
+					}
+				}
+
+				if ($this->x > $this->lMargin && $this->x + $width > $right)
+				{
+					$this->Ln($this->line_height);
+					if ($this->y < $this->ila_height)
+					{
+						$this->SetX(max($this->x, $this->ilaRight));
+					}
+				}
+			}
 
 			// Check if a new page is needed
 			if ($this->y + $thumbheight > $this->PageBreakTrigger)
@@ -819,11 +1081,11 @@ class PdfGenerator extends tFPDF
 				// Vertically center smiley within the current line height
 				$yOffset = max(0, ($this->line_height - $thumbheight) / 2);
 
-				// Render inline smiley
-				$this->Image('elkimg://' . $elkimg, $this->x, $this->y + $yOffset, $thumbwidth, $thumbheight, $attr['type'] ?? '');
+				// Text rendered by Write() starts one cell margin to the right of the cursor.
+				$x = $this->x + ($this->x > $this->lMargin ? self::INLINE_IMAGE_GAP : 0);
+				$this->Image('elkimg://' . $elkimg, $x + $this->cMargin, $this->y + $yOffset, $thumbwidth, $thumbheight, $attr['type'] ?? '');
 
-				// Advance cursor X position with a small spacing gap (~0.8mm)
-				$this->SetX($this->x + $thumbwidth + 0.8);
+				$this->SetX($x + $thumbwidth + self::INLINE_IMAGE_GAP);
 			}
 			else
 			{
@@ -840,7 +1102,7 @@ class PdfGenerator extends tFPDF
 				}
 				else
 				{
-					$this->SetLeftMargin($this->default_lMargin);
+					$this->SetLeftMargin($this->bodyLeftMargin());
 
 					if ($this->ila_height > 0 && $this->y < $this->ila_height)
 					{
@@ -862,26 +1124,27 @@ class PdfGenerator extends tFPDF
 				// Output regular image
 				$this->Image('elkimg://' . $elkimg, $this->x + 2, $this->y, $thumbwidth, $thumbheight, $attr['type'] ?? '');
 				$this->Cell($thumbwidth + 2, $thumbheight, '', 0, 0, 'L', false);
+				$this->ilaRight = $this->x;
 
 				if ($this->ila_image_count > 0)
 				{
 					$new_margin = $this->lMargin + $thumbwidth + 2;
 					$remaining = ($this->default_lMargin + $this->page_width) - $new_margin;
 
-					if ($remaining >= 30)
+					if ($remaining >= self::MINIMUM_IMAGE_TEXT_WIDTH)
 					{
 						$this->SetLeftMargin($new_margin);
 					}
 					else
 					{
-						$this->SetLeftMargin($this->default_lMargin);
+						$this->SetLeftMargin($this->bodyLeftMargin());
 						$this->Ln(max($this->ila_height - $this->y, $this->line_height));
 						$this->ila_height = 0;
 					}
 				}
 				else
 				{
-					$this->SetLeftMargin($this->default_lMargin);
+					$this->SetLeftMargin($this->bodyLeftMargin());
 				}
 			}
 
@@ -944,6 +1207,9 @@ class PdfGenerator extends tFPDF
 
 		require_once(SUBSDIR . '/Package.subs.php');
 
+		$this->image_data = '';
+		$this->image_info = [];
+
 		// Local file or remote?
 		$pathinfo = pathinfo($name);
 
@@ -965,15 +1231,9 @@ class PdfGenerator extends tFPDF
 				$name = substr($name, 0, -4);
 			}
 
-			// No filename means, most likely, this is an url. Possibly to a levgal image.
-			if ($pathinfo['filename'] !== '')
-			{
-				$this->image_data = file_get_contents(str_replace($boardurl, BOARDDIR, $name));
-			}
-			else
-			{
-				$this->image_data = file_get_contents($pathinfo['dirname']);
-			}
+			// A path without a filename is used by some gallery images.
+			$file = $pathinfo['filename'] !== '' ? str_replace($boardurl, BOARDDIR, $name) : $pathinfo['dirname'];
+			$this->image_data = (string) @file_get_contents($file);
 		}
 		else
 		{
@@ -1186,13 +1446,21 @@ class PdfGenerator extends tFPDF
 		$this->_draw_rectangle();
 		$this->Ln($this->line_height);
 
+		$this->pageBodyTop = $this->y;
+
 		// If the quote block wrapped pages, reset the values to the page top
-		if ($this->in_quote)
+		if ($this->in_quote > 0)
 		{
-			$this->quote_start_y = $this->y;
+			$this->quote_start_y = $this->y + self::CALLOUT_PADDING * $this->quoteCalloutDepth;
 			$this->_elk_set_text_color(100, 100, 45);
-			$this->SetFont($this->font_face, '', $this->font_size - 1);
 		}
+
+		foreach (array_keys($this->callouts) as $depth)
+		{
+			$this->callouts[$depth]['top'] = $this->y + self::CALLOUT_PADDING * $depth;
+		}
+		$this->SetLeftMargin($this->bodyLeftMargin());
+		$this->Ln(self::CALLOUT_PADDING * count($this->callouts));
 	}
 
 	/**
@@ -1202,14 +1470,21 @@ class PdfGenerator extends tFPDF
 	{
 		global $scripturl, $topic, $mbname, $txt, $context;
 
+		if ($this->in_quote > 0)
+		{
+			$this->drawQuoteBox($this->PageBreakTrigger);
+		}
+		foreach ($this->callouts as $callout)
+		{
+			$this->drawCalloutBox($callout, $this->PageBreakTrigger);
+		}
+
 		$this->SetLeftMargin($this->default_lMargin);
 		$this->SetFont($this->font_face, '', $this->font_size - 1);
 		$this->SetY($this->h - 6);
 		$this->_draw_line();
 		$this->Write($this->line_height, $txt['page'] . ' ' . $this->page . ' / {elk_nb} ---- ' . html_entity_decode(un_htmlspecialchars($mbname)) . ' ---- ' . $txt['topic'] . ' ' . $txt['link'] . ': ');
-		$this->in_quote++;
 		$this->_add_link($scripturl . '?topic=' . $topic, un_htmlspecialchars($context['topic_subject']));
-		$this->in_quote--;
 	}
 
 	/**
@@ -1239,29 +1514,33 @@ class PdfGenerator extends tFPDF
 	}
 
 	/**
-	 * Set / unset the font style of Bold, Italic, or Underline
-	 * Keeps track of nesting
-	 *
-	 * @param string $tag
-	 * @param boolean $enable
+	 * Tracks nested emphasis independently of the font selected for code blocks.
 	 */
 	private function _set_style(string $tag, bool $enable): void
 	{
-		// Keep track of the style depth / nesting
-		$this->{$tag} = $this->{$tag} ?? 0;
-		$this->{$tag} += ($enable ? 1 : -1);
-
-		$style = '';
-		foreach (['b', 'i', 'u'] as $s)
+		$this->styleDepth[$tag] = max(0, $this->styleDepth[$tag] + ($enable ? 1 : -1));
+		if ($this->FontFamily !== self::MONOSPACE_FONT)
 		{
-			if (isset($this->{$s}) && $this->{$s} > 0)
-			{
-				$style .= $s;
-			}
+			$this->SetFont('', $this->inlineStyle());
 		}
+	}
 
-		// Set / unset the style
-		$this->SetFont('', $style);
+	/**
+	 * Load the monospace font for code blocks and inline code.
+	 */
+	private function loadMonospaceFont(): void
+	{
+		$this->AddFont(self::MONOSPACE_FONT, '', 'DejaVuSansMono.ttf', true);
+	}
+
+	/**
+	 * Returns the current inline style based on the style depth.
+	 *
+	 * @return string The current inline style.
+	 */
+	private function inlineStyle(): string
+	{
+		return implode('', array_keys(array_filter($this->styleDepth)));
 	}
 
 	/**
