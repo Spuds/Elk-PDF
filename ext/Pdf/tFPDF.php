@@ -51,6 +51,7 @@ class tFPDF
 	protected $FontFamily;         // current font family
 	protected $FontStyle;          // current font style
 	protected $underline;          // underlining flag
+	protected $strikethrough = false;
 	protected $CurrentFont;        // current font info
 	protected $FontSizePt;         // current font size in points
 	protected $FontSize;           // current font size in user unit
@@ -343,7 +344,7 @@ class tFPDF
 			$this->Error('The document is closed');
 		}
 		$family = $this->FontFamily;
-		$style = $this->FontStyle . ($this->underline ? 'U' : '');
+		$style = $this->getTextStyle();
 		$fontsize = $this->FontSizePt;
 		$lw = $this->LineWidth;
 		$dc = $this->DrawColor;
@@ -592,6 +593,9 @@ class tFPDF
 			if (file_exists($unifilename . '.mtx.php'))
 			{
 				include($unifilename . '.mtx.php');
+				// The metrics file may have been generated on a different
+				// installation, so always use the font location resolved above
+				$ttffile = $ttffilename;
 			}
 			if (!isset($type, $name) || $originalsize !== $ttfstat['size'])
 			{
@@ -621,7 +625,19 @@ class tFPDF
 				$s .= '$desc=' . var_export($desc, true) . ";\n";
 				$s .= '$up=' . $up . ";\n";
 				$s .= '$ut=' . $ut . ";\n";
-				$s .= '$ttffile=\'' . $ttffile . "';\n";
+				// Store the font path relative to EXTDIR when the font lives in the
+				// forum's own font directory, so the generated metrics file stays
+				// portable across installations
+				$ttffile_path = str_replace('\\', '/', $ttffile);
+				$fontdir = defined('EXTDIR') ? rtrim(str_replace('\\', '/', EXTDIR), '/') . '/Pdf/font/unifont/' : '';
+				if ($fontdir !== '' && strpos($ttffile_path, $fontdir) === 0)
+				{
+					$s .= '$ttffile=EXTDIR . \'/Pdf/font/unifont/' . substr($ttffile_path, strlen($fontdir)) . "';\n";
+				}
+				else
+				{
+					$s .= '$ttffile=\'' . $ttffile . "';\n";
+				}
 				$s .= '$originalsize=' . $originalsize . ";\n";
 				$s .= '$fontkey=\'' . $fontkey . "';\n";
 				$s .= "?>";
@@ -688,15 +704,9 @@ class tFPDF
 			$family = strtolower($family);
 		}
 		$style = strtoupper($style);
-		if (strpos($style, 'U') !== false)
-		{
-			$this->underline = true;
-			$style = str_replace('U', '', $style);
-		}
-		else
-		{
-			$this->underline = false;
-		}
+		$this->underline = str_contains($style, 'U');
+		$this->strikethrough = str_contains($style, 'S');
+		$style = str_replace(['U', 'S'], '', $style);
 		if ($style === 'IB')
 		{
 			$style = 'BI';
@@ -755,6 +765,11 @@ class tFPDF
 		{
 			$this->_out(sprintf('BT /F%d %.2F Tf ET', $this->CurrentFont['i'], $this->FontSizePt));
 		}
+	}
+
+	protected function getTextStyle(): string
+	{
+		return $this->FontStyle . ($this->underline ? 'U' : '') . ($this->strikethrough ? 'S' : '');
 	}
 
 	public function SetFontSize($size)
@@ -821,9 +836,9 @@ class tFPDF
 			$txt2 = '(' . $this->_escape($txt) . ')';
 		}
 		$s = sprintf('BT %.2F %.2F Td %s Tj ET', $x * $this->k, ($this->h - $y) * $this->k, $txt2);
-		if ($this->underline && $txt != '')
+		if ($txt !== '')
 		{
-			$s .= ' ' . $this->_dounderline($x, $y, $txt);
+			$s .= $this->_textDecorations($x, $y, $txt);
 		}
 		if ($this->ColorFlag)
 		{
@@ -962,10 +977,7 @@ class tFPDF
 				}
 				$s .= sprintf('BT %.2F %.2F Td %s Tj ET', ($this->x + $dx) * $k, ($this->h - ($this->y + .5 * $h + .3 * $this->FontSize)) * $k, $txt2);
 			}
-			if ($this->underline)
-			{
-				$s .= ' ' . $this->_dounderline($this->x + $dx, $this->y + .5 * $h + .3 * $this->FontSize, $txt);
-			}
+			$s .= $this->_textDecorations($this->x + $dx, $this->y + .5 * $h + .3 * $this->FontSize, $txt);
 			if ($this->ColorFlag)
 			{
 				$s .= ' Q';
@@ -1760,13 +1772,31 @@ class tFPDF
 		return '(' . $this->_escape($s) . ')';
 	}
 
+	protected function _textDecorations($x, $y, $txt): string
+	{
+		$commands = '';
+		if ($this->underline)
+		{
+			$commands .= ' ' . $this->_dounderline($x, $y, $txt);
+		}
+		if ($this->strikethrough)
+		{
+			$commands .= ' ' . $this->_textDecorationRule($x, $y - .3 * $this->FontSize, $txt);
+		}
+
+		return $commands;
+	}
+
 	protected function _dounderline($x, $y, $txt)
 	{
-		// Underline text
-		$up = $this->CurrentFont['up'];
-		$ut = $this->CurrentFont['ut'];
-		$w = $this->GetStringWidth($txt) + $this->ws * substr_count($txt, ' ');
-		return sprintf('%.2F %.2F %.2F %.2F re f', $x * $this->k, ($this->h - ($y - $up / 1000 * $this->FontSize)) * $this->k, $w * $this->k, -$ut / 1000 * $this->FontSizePt);
+		return $this->_textDecorationRule($x, $y - $this->CurrentFont['up'] / 1000 * $this->FontSize, $txt);
+	}
+
+	protected function _textDecorationRule($x, $y, $txt): string
+	{
+		$width = $this->GetStringWidth($txt) + $this->ws * substr_count($txt, ' ');
+		$thickness = $this->CurrentFont['ut'] / 1000 * $this->FontSizePt;
+		return sprintf('%.2F %.2F %.2F %.2F re f', $x * $this->k, ($this->h - $y) * $this->k, $width * $this->k, -$thickness);
 	}
 
 	protected function _parsejpg($file)
