@@ -104,8 +104,7 @@ class Pdf extends AbstractController
 		}
 
 		// Get all the messages in this topic
-		$_GET['images'] = true;
-		$context['posts'] = topicMessages($topic, 'pdf');
+		$context['posts'] = topicMessages($topic, 'pdf', true, true);
 		$posts_id = array_keys($context['posts']);
 
 		// If a specific message was requested (e.g. topic=64.msg413), limit to that single post
@@ -274,12 +273,13 @@ class Pdf extends AbstractController
 		// Output content to browser
 		$headers
 			->header('Content-Encoding', 'none')
-			->contentType('application/pdf')
+			->contentType('application/pdf', '')
 			->header('Cache-Control', 'must-revalidate, post-check=0, pre-check=0')
 			->header('Pragma', 'public')
-			->header('Content-Length', strlen($out))
-			->header('Content-disposition', 'inline; filename=' . $outputName)
-			->sendHeaders();
+			->header('Content-Length', (string) strlen($out))
+			->header('X-Content-Type-Options', 'nosniff');
+		$headers->setDownloadFileNameHeader($outputName, 'inline');
+		$headers->sendHeaders();
 
 		echo $out;
 
