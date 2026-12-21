@@ -289,10 +289,10 @@ class PdfGenerator extends tFPDF
 
 		// Table attachments can still appear below the post.
 		$tables = $this->extractTables();
-		
+
 		// Prepare callout blocks for PDF rendering by converting them to custom PDF elements.
 		$this->prepareCallouts();
-		
+
 		// Inline code blocks are extracted and replaced with placeholders.
 		$inlineCode = $this->extractInlineCode();
 
@@ -409,7 +409,7 @@ class PdfGenerator extends tFPDF
 				{
 					break;
 				}
-				
+
 				$this->_href = $attr['href'];
 				break;
 			case 'img':
@@ -965,6 +965,8 @@ class PdfGenerator extends tFPDF
 
 	/**
 	 * Converts a 16bit PNG image attachment to an 8-bit PNG format for compatibility.
+	 * Transparency is flattened onto a white background since the PDF image
+	 * parser does not reliably render alpha channels.
 	 *
 	 * @param array $attachment Reference to the attachment array containing file details,
 	 * including 'file_hash' and 'filename'.
@@ -978,6 +980,8 @@ class PdfGenerator extends tFPDF
 		if (ImageMagick::canUse())
 		{
 			$img = new Imagick($attachment['filename']);
+			$img->setImageBackgroundColor(new \ImagickPixel('white'));
+			$img->setImageAlphaChannel(Imagick::ALPHACHANNEL_REMOVE);
 			$img->setImageDepth(8);
 			$img->setImageType(Imagick::IMGTYPE_TRUECOLOR);
 			$success = $img->writeImage($this->temp_file);
@@ -985,11 +989,25 @@ class PdfGenerator extends tFPDF
 		}
 		elseif (GD2::canUse())
 		{
-			$img = imagecreatefrompng($attachment['filename']);
-			imagealphablending($img, false);
-			imagesavealpha($img, true);
-			imageinterlace($img, 0);
-			$success = imagepng($img, $this->temp_file);
+			$src = imagecreatefrompng($attachment['filename']);
+			if ($src !== false)
+			{
+				$width = imagesx($src);
+				$height = imagesy($src);
+
+				// Composite onto a white truecolor canvas so transparent pixels
+				// are rendered white instead of black.
+				$img = imagecreatetruecolor($width, $height);
+				$white = imagecolorallocate($img, 255, 255, 255);
+				imagefilledrectangle($img, 0, 0, $width - 1, $height - 1, $white);
+				imagealphablending($img, true);
+				imagecopy($img, $src, 0, 0, 0, 0, $width, $height);
+				imageinterlace($img, 0);
+				$success = imagepng($img, $this->temp_file);
+
+				imagedestroy($src);
+				imagedestroy($img);
+			}
 		}
 
 		if ($success === true)
