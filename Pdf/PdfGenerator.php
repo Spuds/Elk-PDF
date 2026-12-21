@@ -1274,11 +1274,24 @@ class PdfGenerator extends tFPDF
 	}
 
 	/**
-	 * Converts in-memory SVG image data to PNG format using Imagick.
+	 * Converts in-memory SVG image data to PNG format.
+	 * Prefers rsvg-convert when available, otherwise falls back to Imagick.
+	 * Transparency is flattened onto a white background so the PDF image
+	 * parser does not have to handle an alpha channel.
 	 */
 	private function _convertSvgToPng(): void
 	{
-		if (!ImageMagick::canUse() || empty($this->image_data))
+		if (empty($this->image_data))
+		{
+			return;
+		}
+
+		if ($this->_convertSvgWithRsvg())
+		{
+			return;
+		}
+
+		if (!ImageMagick::canUse())
 		{
 			return;
 		}
@@ -1286,9 +1299,13 @@ class PdfGenerator extends tFPDF
 		try
 		{
 			$im = new Imagick();
-			$im->setBackgroundColor(new \ImagickPixel('transparent'));
+			$im->setBackgroundColor(new \ImagickPixel('white'));
 			$im->readImageBlob($this->image_data);
-			$im->setImageFormat('png32');
+			$im->setImageBackgroundColor(new \ImagickPixel('white'));
+			$im->setImageAlphaChannel(Imagick::ALPHACHANNEL_REMOVE);
+			$im->setImageDepth(8);
+			$im->setImageType(Imagick::IMGTYPE_TRUECOLOR);
+			$im->setImageFormat('png');
 
 			$this->image_data = $im->getImageBlob();
 			$im->clear();
@@ -1298,6 +1315,181 @@ class PdfGenerator extends tFPDF
 			// Conversion failed, reset image_data so it falls back to a text link
 			$this->image_data = '';
 		}
+	}
+
+	/**
+	 * Finds the rsvg-convert executable if it is available.
+	 *
+	 * @return string|null
+	 */
+	private function _findRsvgConvert(): ?string
+	{
+		static $path = false;
+
+		if ($path !== false)
+		{
+			return $path;
+		}
+
+		$path = null;
+		if (PHP_OS_FAMILY !== 'Windows' && function_exists('shell_exec'))
+		{
+			$found = @shell_exec('command -v rsvg-convert 2>/dev/null');
+			if (is_string($found) && trim($found) !== '')
+			{
+				$path = trim($found);
+			}
+		}
+
+		return $path;
+	}
+
+	/**
+	 * Converts SVG data to PNG using rsvg-convert.
+	 *
+	 * @return bool
+	 */
+	private function _convertSvgWithRsvg(): bool
+	{
+		$rsvg = $this->_findRsvgConvert();
+		if ($rsvg === null || empty($this->image_data))
+		{
+			return false;
+		}
+
+		$tmp = tempnam(sys_get_temp_dir(), 'elkpdf_');
+		if ($tmp === false)
+		{
+			return false;
+		}
+
+		$svgFile = $tmp . '.svg';
+		if (!@rename($tmp, $svgFile))
+		{
+			@unlink($tmp);
+
+			return false;
+		}
+
+		if (@file_put_contents($svgFile, $this->image_data) === false)
+		{
+			@unlink($svgFile);
+
+			return false;
+		}
+
+		$dimensions = $this->_getSvgDimensions();
+		$sizeArgs = '';
+		if ($dimensions[0] > 0 && $dimensions[1] > 0)
+		{
+			$sizeArgs = ' --width=' . (int) round($dimensions[0]) . ' --height=' . (int) round($dimensions[1]);
+		}
+
+		$command = 'timeout 10 ' . escapeshellarg($rsvg) . ' --format=png' . $sizeArgs . ' ' . escapeshellarg($svgFile) . ' 2>/dev/null';
+		$png = @shell_exec($command);
+		@unlink($svgFile);
+
+		if (!is_string($png) || $png === '' || !str_starts_with($png, "\x89PNG\r\n\x1a\n"))
+		{
+			return false;
+		}
+
+		$png = $this->_flattenPngOnWhite($png);
+		if ($png === '' || !str_starts_with($png, "\x89PNG\r\n\x1a\n"))
+		{
+			return false;
+		}
+
+		$this->image_data = $png;
+
+		return true;
+	}
+
+	/**
+	 * Determines the SVG viewBox or explicit pixel dimensions.
+	 *
+	 * @return array{0: float, 1: float}
+	 */
+	private function _getSvgDimensions(): array
+	{
+		if (!preg_match('/<svg\b[^>]*>/i', $this->image_data, $match))
+		{
+			return [0.0, 0.0];
+		}
+
+		$tag = $match[0];
+		if (preg_match('/\bviewBox\s*=\s*(["\'])(.*?)\1/i', $tag, $viewBox))
+		{
+			$parts = preg_split('/[\s,]+/', trim($viewBox[2]));
+			if (count($parts) >= 4 && is_numeric($parts[2]) && is_numeric($parts[3]))
+			{
+				return [(float) $parts[2], (float) $parts[3]];
+			}
+		}
+
+		if (preg_match('/\bwidth\s*=\s*["\']\s*([\d.]+)/i', $tag, $width)
+			&& preg_match('/\bheight\s*=\s*["\']\s*([\d.]+)/i', $tag, $height))
+		{
+			return [(float) $width[1], (float) $height[1]];
+		}
+
+		return [0.0, 0.0];
+	}
+
+	/**
+	 * Flattens PNG image data onto a white background and ensures 8-bit output.
+	 *
+	 * @param string $data
+	 * @return string
+	 */
+	private function _flattenPngOnWhite(string $data): string
+	{
+		if (ImageMagick::canUse())
+		{
+			try
+			{
+				$im = new Imagick();
+				$im->readImageBlob($data);
+				$im->setImageBackgroundColor(new \ImagickPixel('white'));
+				$im->setImageAlphaChannel(Imagick::ALPHACHANNEL_REMOVE);
+				$im->setImageDepth(8);
+				$im->setImageType(Imagick::IMGTYPE_TRUECOLOR);
+				$im->setImageFormat('png');
+				$png = $im->getImageBlob();
+				$im->clear();
+
+				return $png;
+			}
+			catch (\Exception)
+			{
+				// Fall through to GD
+			}
+		}
+
+		if (GD2::canUse())
+		{
+			$src = @imagecreatefromstring($data);
+			if ($src !== false)
+			{
+				$width = imagesx($src);
+				$height = imagesy($src);
+				$img = imagecreatetruecolor($width, $height);
+				$white = imagecolorallocate($img, 255, 255, 255);
+				imagefilledrectangle($img, 0, 0, $width - 1, $height - 1, $white);
+				imagealphablending($img, true);
+				imagecopy($img, $src, 0, 0, 0, 0, $width, $height);
+				imageinterlace($img, 0);
+				ob_start();
+				$success = imagepng($img);
+				$png = (string) ob_get_clean();
+				imagedestroy($src);
+				imagedestroy($img);
+
+				return $success ? $png : '';
+			}
+		}
+
+		return $data;
 	}
 
 	/**
