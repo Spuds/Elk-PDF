@@ -19,6 +19,7 @@ use ElkArte\ext\Pdf\VariableStream;
 use ElkArte\Helper\Util;
 use ElkArte\Http\Headers;
 use ElkArte\Languages\Txt;
+use ElkArte\User;
 
 /**
  * PDF Controller
@@ -88,6 +89,7 @@ class Pdf extends AbstractController
 			Txt::load('Post');
 			require_once(SUBSDIR . '/Poll.subs.php');
 
+			$context['user']['started'] = !User::$info->is_guest && (int) User::$info->id === (int) $topicinfo['id_member_started'];
 			loadPollContext($topicinfo['id_poll']);
 		}
 
